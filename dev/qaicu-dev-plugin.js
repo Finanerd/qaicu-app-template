@@ -19,16 +19,24 @@
 // QDB.settings and QDB.userSettings are kept in .qaicu-dev-data.json in both
 // modes. Not stood in: the consent prompt (the real host asks the person the
 // first time the app touches a dataset) and reports.* (they need a signed-in session).
+// files.* work in mock mode, with the contents in .qaicu-dev-files; Qaicu gives an
+// API key no access to files, so in live mode they reject.
 //
 // Everything here is dev-only (`apply: 'serve'`); the production build never
 // includes any of it.
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { createReadStream, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 
 export const DEV_DATA_FILE = resolve(process.cwd(), '.qaicu-dev-data.json');
+const DEV_FILES_DIR = resolve(process.cwd(), '.qaicu-dev-files');
 
 const QDB_PATH = '/__qaicu/qdb';
+const UPLOAD_PATH = '/__qaicu/upload';
+const FILE_PATH = '/__qaicu/file';
+const MAX_FILE_MB = 100;
+const FILE_URL_LIFETIME_MS = 60 * 60 * 1000;
 const API_PREFIX = '/api/external/';
 const DEFAULT_LATENCY_MS = 120;
 const DEFAULT_URL = 'https://app.qaicu.ai';
@@ -63,15 +71,27 @@ export function qaicuDev(options = {}) {
           : `\n  Qaicu bridge: MOCK -> ${relativeToCwd(DEV_DATA_FILE)}  (npm run dev:reset to empty)\n`,
       );
 
-      server.middlewares.use(QDB_PATH, async (req, res) => {
-        if (req.method !== 'POST') return json(res, 405, { error: 'POST only' });
-        try {
-          const { op, params } = parseJson(await readBody(req)) || {};
-          json(res, 200, { value: await runOperation(op, params, send, store) });
-        } catch (error) {
-          json(res, 400, { error: error instanceof Error ? error.message : String(error) });
-        }
-      });
+      const answer = (path, readCall) =>
+        server.middlewares.use(path, async (req, res) => {
+          if (req.method !== 'POST') return json(res, 405, { error: 'POST only' });
+          try {
+            const { op, params } = await readCall(req);
+            json(res, 200, { value: await runOperation(op, params, send, store, live) });
+          } catch (error) {
+            json(res, 400, { error: error instanceof Error ? error.message : String(error) });
+          }
+        });
+
+      answer(QDB_PATH, async (req) => parseJson((await readBody(req)).toString('utf8')) || {});
+      // A file does not fit in the JSON of the other operations: its bytes are the body here.
+      answer(UPLOAD_PATH, async (req) => ({
+        op: 'files.upload',
+        params: {
+          ...Object.fromEntries(new URL(req.url, 'http://localhost').searchParams),
+          content: await readBody(req),
+        },
+      }));
+      server.middlewares.use(FILE_PATH, (req, res) => serveFile(store, req, res));
     },
 
     transformIndexHtml() {
@@ -138,20 +158,64 @@ function bridgeScript({ session, latencyMs, saved }) {
       }, { enableHighAccuracy: !!options.highAccuracy, timeout: timeout, maximumAge: 0 });
     });
   };
-  q.call = function(op, params){
-    return wait(LATENCY).then(function(){
-      return fetch(${JSON.stringify(QDB_PATH)}, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ op: String(op), params: params || {} })
-      });
-    }).then(function(res){
+  function post(path, init){
+    return fetch(path, Object.assign({ method: "POST" }, init)).then(function(res){
       return res.json().then(function(body){
         if (!res.ok) throw new Error(body.error || "Qaicu refused the request.");
         return body.value;
       });
     });
+  }
+  function run(op, params){
+    return post(${JSON.stringify(QDB_PATH)}, {
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ op: String(op), params: params })
+    });
+  }
+  // The operations whose files cannot travel as JSON.
+  var withFiles = {
+    "files.upload": function(params){
+      var file = params.file;
+      if (!(file instanceof Blob)) throw new Error('"file" must be a File or a Blob.');
+      if (file.size === 0) throw new Error("The file is empty.");
+      if (file.size > ${MAX_FILE_MB} * 1024 * 1024) throw new Error("The file is too large: at most ${MAX_FILE_MB} MB.");
+      var query = new URLSearchParams({
+        dataset: params.dataset || "",
+        name: params.name || file.name || "file",
+        type: file.type || "application/octet-stream"
+      });
+      return post(${JSON.stringify(UPLOAD_PATH)} + "?" + query, { body: file });
+    },
+    "files.url": function(params){
+      return run("files.url", params).then(function(info){
+        info.url = new URL(info.url, location.origin).href;
+        return info;
+      });
+    },
+    "files.get": function(params){
+      return run("files.url", params).then(function(info){
+        return fetch(info.url).then(function(res){
+          if (!res.ok) throw new Error("The file has no content");
+          return res.blob();
+        }).then(function(content){
+          return { fileId: info.fileId, name: info.name, type: info.type, size: info.size,
+            file: new File([content], info.name, { type: info.type }) };
+        });
+      });
+    }
   };
+  q.call = function(op, params){
+    return wait(LATENCY).then(function(){
+      return Object.hasOwn(withFiles, op) ? withFiles[op](params || {}) : run(op, params || {});
+    });
+  };
+  // QDB.rows.list(params) for QDB.call("rows.list", params); settings and userSettings are already the values themselves.
+  var data = Object.keys(q);
+  ${JSON.stringify(OPERATION_NAMES)}.forEach(function(op){
+    var name = op.split(".");
+    if (data.indexOf(name[0]) >= 0) return;
+    (q[name[0]] = q[name[0]] || {})[name[1]] = function(params){ return q.call(op, params); };
+  });
   q.putSettings = function(value){
     return q.call("settings.put", { settings: value }).then(function(){ q.settings = value; return value; });
   };
@@ -226,10 +290,40 @@ const OPERATIONS = {
     await send('POST', `${datasetPath(dataset)}/rows/delete`, { externalIds: list(params, 'externalIds') });
   },
 
+  'files.upload': async (params, _send, store) => {
+    const dataset = text(params, 'dataset');
+    if (!Buffer.isBuffer(params.content)) throw new Error('"file" must be a File or a Blob.');
+    return describeFile(store.addFile(dataset, text(params, 'name'), text(params, 'type'), params.content));
+  },
+
+  'files.info': async (params, _send, store) => describeFile(fileAt(params, store)),
+
+  // The bridge downloads the content from the address it gets from files.url.
+  'files.get': async (params, _send, store) => describeFile(fileAt(params, store)),
+
+  'files.url': async (params, _send, store) => {
+    const file = fileAt(params, store);
+    const { token, expiresAt } = store.createFileAddress(file.id);
+    return { ...describeFile(file), url: `${FILE_PATH}/${token}`, expiresAt: new Date(expiresAt).toISOString() };
+  },
+
+  'files.remove': async (params, _send, store) => store.removeFile(fileAt(params, store)),
+
   'settings.put': async (params, _send, store) => store.putSettings('settings', settingsObject(params)),
 
   'userSettings.put': async (params, _send, store) => store.putSettings('userSettings', settingsObject(params)),
 };
+
+const OPERATION_NAMES = [...Object.keys(OPERATIONS), 'reports.list', 'reports.run'];
+
+function fileAt(params, store) {
+  const dataset = text(params, 'dataset');
+  const id = text(params, 'fileId');
+  if (!GUID.test(id)) throw new Error(`"${id}" is not a file id.`);
+  return store.getFile(dataset, id);
+}
+
+const describeFile = ({ id, name, type, size }) => ({ fileId: id, name, type, size });
 
 const MAX_SETTINGS_BYTES = 64 * 1024;
 
@@ -242,18 +336,17 @@ function settingsObject(params) {
   return value;
 }
 
-function runOperation(op, params, send, store) {
+function runOperation(op, params, send, store, live) {
+  if (live && typeof op === 'string' && op.startsWith('files.')) {
+    throw new Error(`${op} does not work with QAICU_API_KEY. Remove the key from .env to use files with the local mock.`);
+  }
   const operation = typeof op === 'string' ? OPERATIONS[op] : undefined;
   if (!operation) {
     if (typeof op === 'string' && op.startsWith('reports.')) {
       throw new Error(`${op} needs a signed-in Qaicu session and does not run in the dev stand-in.`);
     }
     throw new Error(
-      `"${String(op)}" is not something a Qaicu app can do. Available: ${[
-        ...Object.keys(OPERATIONS),
-        'reports.list',
-        'reports.run',
-      ].join(', ')}.`,
+      `"${String(op)}" is not something a Qaicu app can do. Available: ${OPERATION_NAMES.join(', ')}.`,
     );
   }
   return operation(params && typeof params === 'object' ? params : {}, send, store);
@@ -302,6 +395,42 @@ function mockBackend(store) {
     }
     return payload;
   };
+}
+
+/** Answers an address from files.url as Qaicu does: as an attachment, in parts when asked, so a video can seek. */
+function serveFile(store, req, res) {
+  const file = store.fileAtAddress(new URL(req.url, 'http://localhost').pathname.slice(1));
+  if (!file) return json(res, 404, { error: 'The address has expired or is not valid' });
+
+  const name = encodeURIComponent(file.name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16)}`);
+  res.setHeader('Content-Type', file.type);
+  res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${name}`);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'private, no-cache');
+  res.setHeader('Accept-Ranges', 'bytes');
+
+  let start = 0;
+  let end = file.size - 1;
+  const [, first, last] = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '') || [];
+  if (first || last) {
+    if (first) {
+      start = Number(first);
+      if (last) end = Math.min(Number(last), end);
+    } else {
+      start = Math.max(file.size - Number(last), 0);
+    }
+    if (start > end) {
+      res.statusCode = 416;
+      res.setHeader('Content-Range', `bytes */${file.size}`);
+      return res.end();
+    }
+    res.statusCode = 206;
+    res.setHeader('Content-Range', `bytes ${start}-${end}/${file.size}`);
+  }
+  res.setHeader('Content-Length', end - start + 1);
+  createReadStream(store.contentPath(file.id), { start, end })
+    .on('error', () => res.destroy())
+    .pipe(res);
 }
 
 // ------------------------------------------------------------- the dev chrome
@@ -404,10 +533,12 @@ class MockStore {
   constructor(file) {
     this.file = file;
     this.data = this.#load();
+    // Token -> file id and expiry. Not saved: a restart ends the addresses.
+    this.addresses = new Map();
   }
 
   #load() {
-    const empty = { datasets: {}, settings: {}, userSettings: {} };
+    const empty = { datasets: {}, files: {}, settings: {}, userSettings: {} };
     if (!existsSync(this.file)) return empty;
     try {
       const parsed = JSON.parse(readFileSync(this.file, 'utf8'));
@@ -426,6 +557,60 @@ class MockStore {
   putSettings(kind, value) {
     this.data[kind] = value;
     this.#save();
+  }
+
+  contentPath(id) {
+    return join(DEV_FILES_DIR, id);
+  }
+
+  #dataset(name) {
+    const dataset = this.#find(name);
+    if (!dataset) throw new Error(`Dataset with name '${name}' not found`);
+    return dataset;
+  }
+
+  addFile(datasetName, name, type, content) {
+    const dataset = this.#dataset(datasetName);
+    const file = { id: randomUUID(), dataset: dataset.name, name, type, size: content.length };
+    mkdirSync(DEV_FILES_DIR, { recursive: true });
+    writeFileSync(this.contentPath(file.id), content);
+    this.data.files[file.id] = file;
+    this.#save();
+    return file;
+  }
+
+  #fileOf(dataset, id) {
+    const file = this.data.files[String(id).toLowerCase()];
+    return file && file.dataset === dataset.name && existsSync(this.contentPath(file.id)) ? file : null;
+  }
+
+  getFile(datasetName, id) {
+    const file = this.#fileOf(this.#dataset(datasetName), id);
+    if (!file) throw new Error(`"${datasetName}" has no such file`);
+    return file;
+  }
+
+  removeFile(file) {
+    const dataset = this.#dataset(file.dataset);
+    if (dataset.rows.some((row) => fileColumns(dataset).some((column) => row.dimensionValues[column] === file.id))) {
+      throw new Error('A row still uses this file. Remove the row, or save it without the file, first');
+    }
+    rmSync(this.contentPath(file.id), { force: true });
+    delete this.data.files[file.id];
+    this.#save();
+  }
+
+  createFileAddress(fileId) {
+    const token = randomUUID();
+    const expiresAt = Date.now() + FILE_URL_LIFETIME_MS;
+    this.addresses.set(token, { fileId, expiresAt });
+    return { token, expiresAt };
+  }
+
+  fileAtAddress(token) {
+    const address = this.addresses.get(token);
+    const file = address && address.expiresAt > Date.now() ? this.data.files[address.fileId] : null;
+    return file && existsSync(this.contentPath(file.id)) ? file : null;
   }
 
   #save() {
@@ -518,13 +703,31 @@ class MockStore {
       return { status: 400, body: 'At least one row is required' };
     }
 
-    const now = new Date().toISOString();
-    for (const row of body.rows) {
+    const rows = [];
+    for (const [index, row] of body.rows.entries()) {
       if (!row || !row.externalId) return { status: 400, body: 'Every row needs an externalId' };
       const values = stringifyValues(row.dimensionValues);
-      const at = dataset.rows.findIndex((r) => r.externalId === row.externalId);
+      const current = dataset.rows.find((r) => r.externalId === row.externalId);
+      for (const column of fileColumns(dataset)) {
+        const value = values[column];
+        if (!value || value === current?.dimensionValues[column]) continue;
+        const file = this.#fileOf(dataset, value);
+        if (!file) {
+          return {
+            status: 400,
+            body: `rows[${index}].${column} is "${value}", which is not a file of this dataset. Upload the file to the dataset first.`,
+          };
+        }
+        values[column] = file.id;
+      }
+      rows.push({ externalId: row.externalId, values });
+    }
+
+    const now = new Date().toISOString();
+    for (const { externalId, values } of rows) {
+      const at = dataset.rows.findIndex((r) => r.externalId === externalId);
       if (at === -1) {
-        dataset.rows.push({ externalId: row.externalId, dimensionValues: values, createdAt: now, updatedAt: now });
+        dataset.rows.push({ externalId, dimensionValues: values, createdAt: now, updatedAt: now });
       } else {
         dataset.rows[at] = { ...dataset.rows[at], dimensionValues: values, updatedAt: now };
       }
@@ -546,7 +749,11 @@ class MockStore {
   }
 }
 
-const DIMENSION_TYPES = ['Date', 'Number', 'Text', 'Select'];
+const DIMENSION_TYPES = ['Date', 'Number', 'Text', 'Select', 'File'];
+
+const GUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+const fileColumns = (dataset) => dataset.dimensionSettings.filter((d) => d.type === 'File').map((d) => d.name);
 
 function toDatasetResponse(dataset) {
   return {
@@ -570,7 +777,7 @@ function readBody(req) {
   return new Promise((resolvePromise, reject) => {
     const chunks = [];
     req.on('data', (chunk) => chunks.push(chunk));
-    req.on('end', () => resolvePromise(Buffer.concat(chunks).toString('utf8')));
+    req.on('end', () => resolvePromise(Buffer.concat(chunks)));
     req.on('error', reject);
   });
 }

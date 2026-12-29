@@ -1,13 +1,18 @@
 import { describe, expect, it, afterEach } from 'vitest';
 import {
+  deleteFile,
   deleteRows,
   ensureDataset,
+  getFile,
+  getFileInfo,
+  getFileUrl,
   getRows,
   getSession,
   getSettings,
   getUserSettings,
   putSettings,
   putUserSettings,
+  uploadFile,
   upsertRows,
 } from './qaicu';
 
@@ -111,6 +116,28 @@ describe('qaicu data helpers', () => {
   it('rejects when there is no host', async () => {
     await expect(getRows('Tasks')).rejects.toThrow('not available');
     await expect(putSettings({})).rejects.toThrow('not available');
+  });
+});
+
+describe('qaicu files', () => {
+  it('names the dataset and the file, never an address', async () => {
+    const file = new File(['x'], 'a.txt', { type: 'text/plain' });
+    const calls = stubBridge(({ op }) => (op === 'files.get' ? { fileId: 'f1', file } : { fileId: 'f1' }));
+
+    await expect(uploadFile('Materials', file, 'b.txt')).resolves.toEqual({ fileId: 'f1' });
+    await getFileInfo('Materials', 'f1');
+    await getFileUrl('Materials', 'f1');
+    await expect(getFile('Materials', 'f1')).resolves.toBe(file);
+    await deleteFile('Materials', 'f1');
+
+    const params = { dataset: 'Materials', fileId: 'f1' };
+    expect(calls).toEqual([
+      { op: 'files.upload', params: { dataset: 'Materials', file, name: 'b.txt' } },
+      { op: 'files.info', params },
+      { op: 'files.url', params },
+      { op: 'files.get', params },
+      { op: 'files.remove', params },
+    ]);
   });
 });
 
