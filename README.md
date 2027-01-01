@@ -75,10 +75,11 @@ and `putUserSettings(obj)`, or use the `useSettings()` hook in React.
 provides the same `window.QDB` bridge and operations as the real thing, including
 the short delay before the bridge is ready. It has two modes:
 
-- **Mock** (default): data is stored in `.qaicu-dev-data.json`. You don't need a
-  Qaicu instance, the data survives restarts, and `npm run dev:reset` clears it.
+- **Mock** (default): data is stored in `.qaicu-dev-data.json` and uploaded files
+  in `.qaicu-dev-files`. You don't need a Qaicu instance, the data survives
+  restarts, and `npm run dev:reset` clears it.
 - **Live**: set `QAICU_API_KEY` in `.env`, and the same calls go to Qaicu
-  using that key.
+  using that key. File operations work only in mock mode.
 
 The plugin only runs in the dev server and is not part of the build.
 

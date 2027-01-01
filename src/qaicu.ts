@@ -18,7 +18,8 @@ export interface QaicuRow {
   updatedAt?: string;
 }
 
-export type DimensionType = 'Date' | 'Number' | 'Text' | 'Select';
+/** A File column holds the `fileId` of a file uploaded to the same dataset. */
+export type DimensionType = 'Date' | 'Number' | 'Text' | 'Select' | 'File';
 
 export interface DimensionSetting {
   name: string;
@@ -122,8 +123,40 @@ export interface ReportResult {
   }[];
 }
 
+/** A file in a dataset. */
+export interface QaicuFile {
+  fileId: string;
+  name: string;
+  /** MIME type. */
+  type: string;
+  /** Bytes. */
+  size: number;
+}
+
+/** A file with an address for an `<img>`, a `<video>` or a download link. */
+export interface QaicuFileUrl extends QaicuFile {
+  url: string;
+  /** When the address stops working (ISO 8601), an hour after it was asked for. */
+  expiresAt: string;
+}
+
+interface FileParams {
+  dataset: string;
+  fileId: string;
+}
+
+interface QdbFiles {
+  upload: (params: { dataset: string; file: Blob; name?: string }) => Promise<QaicuFile>;
+  info: (params: FileParams) => Promise<QaicuFile>;
+  get: (params: FileParams) => Promise<QaicuFile & { file: File }>;
+  url: (params: FileParams) => Promise<QaicuFileUrl>;
+  remove: (params: FileParams) => Promise<void>;
+}
+
 interface QdbBridge {
   ready: boolean;
+  /** `QDB.files.url(params)` for `QDB.call('files.url', params)`. Absent on older hosts. */
+  files?: QdbFiles;
   /** Known before the app runs, unlike the session. Absent on older hosts. */
   placement?: Placement;
   session: QaicuSession;
@@ -312,6 +345,38 @@ export function upsertRows(name: string, rows: QaicuRow[]): Promise<void> {
 /** Delete rows by `externalId`. */
 export function deleteRows(name: string, externalIds: string[]): Promise<void> {
   return call<void>('rows.remove', { dataset: name, externalIds });
+}
+
+/**
+ * Store a file (at most 100 MB) in a dataset. Then save its `fileId` in a File
+ * column of a row in the same dataset. `name` overrides the file's own name.
+ */
+export function uploadFile(dataset: string, file: Blob, name?: string): Promise<QaicuFile> {
+  return call<QaicuFile>('files.upload', { dataset, file, name });
+}
+
+/** A file's name, type and size, without downloading it. */
+export function getFileInfo(dataset: string, fileId: string): Promise<QaicuFile> {
+  return call<QaicuFile>('files.info', { dataset, fileId });
+}
+
+/**
+ * An address for an `<img>`, a `<video>` or a download link. It works for an
+ * hour and opens the file for anyone who has it: ask again each time the file is
+ * shown, never save it. `fetch` does not work with it; use `getFile`.
+ */
+export function getFileUrl(dataset: string, fileId: string): Promise<QaicuFileUrl> {
+  return call<QaicuFileUrl>('files.url', { dataset, fileId });
+}
+
+/** Downloads a whole file, for reading its content in the app. */
+export function getFile(dataset: string, fileId: string): Promise<File> {
+  return call<{ file: File }>('files.get', { dataset, fileId }).then((result) => result.file);
+}
+
+/** Deletes a file. Rejects while a row still uses it: change or delete the row first. */
+export function deleteFile(dataset: string, fileId: string): Promise<void> {
+  return call<void>('files.remove', { dataset, fileId });
 }
 
 /** The company's saved reports. */

@@ -47,6 +47,8 @@ import {
   Button, Note, Badge, EmptyState, Stat, StatRow, DataTable,
   // data
   useCollection, useDataset, upsertRows, deleteRows,
+  // files (see "Files")
+  uploadFile, getFileInfo, getFileUrl, getFile, deleteFile,
   // where it runs (see "On a dashboard")
   getPlacement, canOpenApp, openApp,
   // the viewer's position (see "Location")
@@ -106,7 +108,8 @@ button and lands in a modal.
 Qaicu stores data as **datasets** (tables) of **rows**. A row is a stable
 `externalId` plus a map of `{ dimensionName: value }`, and **every value is a
 string** — dates `YYYY-MM-DD`, numbers `"12.5"`. A dimension's `type` is one of
-`Text | Number | Date | Select` (for `Select`, pass `values: [{ name: 'a' }]`).
+`Text | Number | Date | Select | File` (for `Select`, pass
+`values: [{ name: 'a' }]`; for `File`, see "Files").
 
 `useCollection` is the whole data layer for CRUD over one dataset. It ensures the
 dataset exists, flattens rows into items, and gives you add/update/remove that
@@ -148,6 +151,55 @@ table (`Partners`) should fall back to an empty list, not crash.
 Pick dataset names deliberately: they are the company's own tables, shared with
 everything else in Qaicu. `TimeEntries` is a table someone else can also report
 on; `MyAppData` is not.
+
+## Files
+
+Pictures, PDFs, videos and other files (at most 100 MB each) belong to a dataset.
+Upload the file first, then save its `fileId` in a `File` column of the same dataset:
+
+```tsx
+const { items, add, update, remove } = useCollection('Materials', [
+  { name: 'Title', type: 'Text' },
+  { name: 'Attachment', type: 'File' },
+]);
+
+// attach: file comes from <input type="file" onChange={(e) => attach(e.target.files[0])} />
+const { fileId } = await uploadFile('Materials', file);
+await add({ Title: file.name, Attachment: fileId });
+
+// delete: the row first, because a file that a row uses cannot be deleted
+await remove(item.id);
+await deleteFile('Materials', item.Attachment);
+```
+
+Show a file from the address `getFileUrl` gives:
+
+```tsx
+function Picture({ fileId }: { fileId: string }) {
+  const [url, setUrl] = useState('');
+  useEffect(() => {
+    let current = true;
+    getFileUrl('Materials', fileId).then((file) => current && setUrl(file.url), () => {});
+    return () => { current = false; };
+  }, [fileId]);
+  return url ? <img src={url} alt="" style={{ maxWidth: '100%' }} /> : null;
+}
+```
+
+- **Never save the address.** It works for an hour, and anyone who has it can open
+  the file. Save the `fileId` and ask for a new address each time the file is shown.
+- **A video** (`<video src={url} controls />`) starts and seeks without being
+  downloaded first. Left paused past `expiresAt`, it fails when it continues: on its
+  `error` event, get a new address and set `currentTime` back.
+- **A download link** is `<a href={url} target="_blank">`.
+- **PDFs do not open inside the app** in Chrome and Edge. Offer a download link, or
+  draw the PDF from `getFile` with a library such as PDF.js bundled into the app.
+- **To read the content**, use `getFile(dataset, fileId)`, which returns a `File`.
+  `fetch` does not work with the address.
+- **Replacing a file** leaves the old one in place: save the row with the new
+  `fileId`, then `deleteFile` the old one.
+- A viewer who sees only some rows gets only the files of those rows and the ones
+  they uploaded. Handle the rejection.
 
 ## Location
 
@@ -212,11 +264,13 @@ report a widget.
 
 `npm run dev` serves the app with a stand-in for Qaicu (`dev/qaicu-dev-plugin.js`):
 the same `window.QDB` bridge and the same operations, answered from
-`.qaicu-dev-data.json`. `npm run dev:reset` empties it. It does not ask for
-dataset consent and does not run reports.
+`.qaicu-dev-data.json`, with uploaded files in `.qaicu-dev-files`.
+`npm run dev:reset` empties both. It does not ask for dataset consent and does
+not run reports.
 
 Set `QAICU_API_KEY` in `.env` and the same operations go to a real Qaicu
-instead — same code path, real datasets.
+instead — same code path, real datasets. Files are the exception: they work only
+with the local mock.
 
 ## Deploying
 
