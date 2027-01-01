@@ -1,0 +1,87 @@
+name: Publish Qaicu app
+
+on:
+  workflow_call:
+    inputs:
+      publish:
+        type: boolean
+        default: false
+        description: Build and upload the app. By default only check Azure access.
+
+permissions: {}
+
+jobs:
+  build:
+    if: inputs.publish && github.ref == 'refs/heads/main' && github.event.repository.owner.id == 205200222
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run check
+      - run: npm run build
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        id: bundle
+        with:
+          name: qaicu-app-${{ github.run_attempt }}
+          path: dist/index.html
+          if-no-files-found: error
+          retention-days: 1
+    outputs:
+      artifact: ${{ steps.bundle.outputs.artifact-id }}
+
+  storage:
+    needs: build
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' &&
+      github.event.repository.owner.id == 205200222 &&
+      ((!inputs.publish && needs.build.result == 'skipped') ||
+      (inputs.publish && needs.build.result == 'success' && needs.build.outputs.artifact != ''))
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      APP_REPO: ${{ github.event.repository.name }}
+    steps:
+      - name: Resolve app path
+        shell: bash
+        run: |
+          case "$APP_REPO" in
+            qaicu-weather|qaicu-roadmap|qaicu-timetracker|qaicu-koulutukset) path="${APP_REPO#qaicu-}" ;;
+            qaicu-integrations|qaicu-app-template) exit 1 ;;
+            qaicu-*) path="$APP_REPO" ;;
+            *) exit 1 ;;
+          esac
+          echo "APP_PATH=$path" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: inputs.publish
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          path: bundle
+          merge-multiple: true
+      - uses: azure/login@814a0cba87cc67bdd2c5cb469183f1dbdad0e045
+        with:
+          client-id: 8562e43d-a131-46e8-a28c-bf4409c1256b
+          tenant-id: 68993303-f10c-4948-9137-fe074cc4a5ee
+          subscription-id: f357b85f-3fac-4d00-a9e0-e478c47684a7
+      - name: Read blob metadata only
+        if: ${{ !inputs.publish }}
+        run: |
+          az storage blob show --account-name qaicuapp --auth-mode login \
+            --container-name '$web' --name "$APP_PATH/index.html" \
+            --query properties.contentLength -o tsv
+      - name: Upload app
+        if: inputs.publish
+        run: |
+          az storage blob upload --account-name qaicuapp --auth-mode login \
+            --container-name '$web' --name "$APP_PATH/index.html" \
+            --file bundle/index.html --overwrite true --content-type text/html \
+            --content-cache-control no-cache -o none
